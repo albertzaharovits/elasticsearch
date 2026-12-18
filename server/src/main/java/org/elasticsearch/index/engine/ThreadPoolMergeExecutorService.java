@@ -11,11 +11,13 @@ package org.elasticsearch.index.engine;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.settings.ClusterSettings;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.settings.Setting.Property;
 import org.elasticsearch.common.unit.ByteSizeValue;
 import org.elasticsearch.common.unit.RelativeByteSizeValue;
+import org.elasticsearch.common.util.concurrent.AbstractRunnable;
 import org.elasticsearch.common.util.concurrent.ConcurrentCollections;
 import org.elasticsearch.core.Nullable;
 import org.elasticsearch.core.Releasable;
@@ -42,6 +44,7 @@ import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -58,6 +61,7 @@ import static org.elasticsearch.cluster.routing.allocation.DiskThresholdSettings
 import static org.elasticsearch.index.engine.ThreadPoolMergeScheduler.Schedule.ABORT;
 import static org.elasticsearch.index.engine.ThreadPoolMergeScheduler.Schedule.BACKLOG;
 import static org.elasticsearch.index.engine.ThreadPoolMergeScheduler.Schedule.RUN;
+import static org.elasticsearch.index.engine.ThreadPoolMergeScheduler.Schedule.SKIP;
 import static org.elasticsearch.index.engine.ThreadPoolMergeScheduler.USE_THREAD_POOL_MERGE_SCHEDULER_SETTING;
 import static org.elasticsearch.monitor.fs.FsProbe.getFSInfo;
 
@@ -229,6 +233,15 @@ public class ThreadPoolMergeExecutorService implements Closeable {
     private final AtomicIORate targetIORateBytesPerSec = new AtomicIORate(START_IO_RATE.getBytes());
     private final ExecutorService executorService;
     /**
+     * Executes the sweeps that abort, out of band, the waiting merge tasks whose merges got flagged as aborted,
+     * see {@link #abortWaitingMergeTasksFlaggedAsAborted}.
+     */
+    private final Executor abortedMergeTasksSweepExecutor;
+    /**
+     * The merge schedulers for which a sweep is scheduled but has not yet started.
+     */
+    private final Set<ThreadPoolMergeScheduler> mergeSchedulersWithPendingSweep = ConcurrentCollections.newConcurrentSet();
+    /**
      * The maximum number of concurrently running merges, given the number of threads in the pool.
      */
     private final int maxConcurrentMerges;
@@ -258,6 +271,7 @@ public class ThreadPoolMergeExecutorService implements Closeable {
 
     private ThreadPoolMergeExecutorService(ThreadPool threadPool, ClusterSettings clusterSettings, NodeEnvironment nodeEnvironment) {
         this.executorService = threadPool.executor(ThreadPool.Names.MERGE);
+        this.abortedMergeTasksSweepExecutor = threadPool.generic();
         this.maxConcurrentMerges = threadPool.info(ThreadPool.Names.MERGE).getMax();
         // the intent here is to throttle down whenever we submit a task and no other task is running
         this.concurrentMergesFloorLimitForThrottling = 2;
@@ -306,21 +320,80 @@ public class ThreadPoolMergeExecutorService implements Closeable {
             }
             // then enqueue the merge task proper
             enqueueMergeTask(mergeTask);
+            // Whoever flags a merge as aborted (most notably the IndexWriter when it closes) most likely waits for the merge to finish,
+            // but the merge task might have to wait a long time for a merge thread (in the queue, behind other merges, or in its
+            // scheduler's backlog). So finish such merge tasks elsewhere, without waiting for a merge thread. This is subscribed after
+            // the task is enqueued, so that a merge that is already flagged by now (which notifies right away) is not missed.
+            mergeTask.addMergeAbortedListener(
+                ActionListener.running(() -> scheduleAbortOfWaitingMergeTasksFlaggedAsAborted(mergeTask.getMergeScheduler()))
+            );
             return true;
         }
     }
 
     void reEnqueueBackloggedMergeTask(MergeTask mergeTask) {
-        assert mergeTask.hasStartedRunning() == false;
+        // Note that the task might have been aborted out of band while it was backlogged. It is nevertheless enqueued, because every
+        // merge task must be eventually taken off the queue by one of the runnables on the merge thread pool (that will then skip it).
         enqueueMergeTask(mergeTask);
     }
 
     private void enqueueMergeTask(MergeTask mergeTask) {
         // To ensure that for a given merge onMergeQueued is called before onMergeAborted or onMergeCompleted, we call onMergeQueued
         // before adding the merge task to the queue. Adding to the queue should not fail.
-        mergeEventListeners.forEach(l -> l.onMergeQueued(mergeTask.getOnGoingMerge(), mergeTask.getMergeMemoryEstimateBytes()));
+        if (mergeTask.hasStartedRunning() == false) {
+            mergeEventListeners.forEach(l -> l.onMergeQueued(mergeTask.getOnGoingMerge(), mergeTask.getMergeMemoryEstimateBytes()));
+        }
         boolean added = queuedMergeTasks.enqueue(mergeTask);
         assert added;
+    }
+
+    /**
+     * Schedules a sweep (see {@link #abortWaitingMergeTasksFlaggedAsAborted}) on a thread that is NOT a merge thread, unless one is
+     * already scheduled, and not yet started, for the same merge scheduler.
+     */
+    private void scheduleAbortOfWaitingMergeTasksFlaggedAsAborted(ThreadPoolMergeScheduler mergeScheduler) {
+        if (mergeSchedulersWithPendingSweep.add(mergeScheduler) == false) {
+            // the sweep that is already scheduled will also see the merge that was just flagged
+            return;
+        }
+        abortedMergeTasksSweepExecutor.execute(new AbstractRunnable() {
+            @Override
+            protected void doRun() {
+                // removed before sweeping, so that a merge that is flagged while this sweep is running schedules another one
+                mergeSchedulersWithPendingSweep.remove(mergeScheduler);
+                abortWaitingMergeTasksFlaggedAsAborted(mergeScheduler);
+            }
+
+            @Override
+            public void onRejection(Exception e) {
+                // the node is shutting down, the merge tasks are left for the merge threads to abort
+                mergeSchedulersWithPendingSweep.remove(mergeScheduler);
+            }
+
+            @Override
+            public void onFailure(Exception e) {
+                // the merge tasks that were not reached are left for the merge threads to abort
+                logger.warn("failed to abort merge tasks out of band", e);
+            }
+        });
+    }
+
+    /**
+     * Aborts, on the calling thread, the merge tasks that have not started running and whose merge is flagged as aborted: the ones
+     * waiting in the queue here (of any merge scheduler), and the ones in the backlog of the given merge scheduler.
+     * The merge tasks are NOT removed from the queue or the backlog. They are left to make their way to a merge thread, as any other
+     * merge task, but by then there is nothing left to do for them (see {@link ThreadPoolMergeScheduler.Schedule#SKIP}).
+     */
+    private void abortWaitingMergeTasksFlaggedAsAborted(ThreadPoolMergeScheduler mergeScheduler) {
+        // Look at the backlog first, and then at the queue, so that a backlogged task that is concurrently re-enqueued is not missed.
+        // The reverse move, from the queue to the backlog, cannot happen for a task with a merge that is flagged as aborted.
+        List<MergeTask> waitingMergeTasks = mergeScheduler.getBackloggedMergeTasksSnapshot();
+        queuedMergeTasks.copyElementsTo(waitingMergeTasks);
+        for (MergeTask mergeTask : waitingMergeTasks) {
+            if (mergeTask.claimAbortIfMergeAborted()) {
+                abortMergeTask(mergeTask);
+            }
+        }
     }
 
     public boolean allDone() {
@@ -366,6 +439,9 @@ public class ThreadPoolMergeExecutorService implements Closeable {
                             break;
                         } else if (schedule == ABORT) {
                             abortMergeTask(smallestMergeTask);
+                            break;
+                        } else if (schedule == SKIP) {
+                            // the merge task was already aborted out of band, this runnable only had to take it off the queue
                             break;
                         } else {
                             assert schedule == BACKLOG;
@@ -721,6 +797,21 @@ public class ThreadPoolMergeExecutorService implements Closeable {
                 head = enqueuedByBudget.poll();
                 // deducts and holds up that element's budget from the available budget
                 return newElementWithReleasableBudget(head.v1(), head.v2());
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        /**
+         * Copies all the enqueued elements to the given collection, without removing them from this queue.
+         */
+        void copyElementsTo(Collection<? super E> c) {
+            final ReentrantLock lock = this.lock;
+            lock.lock();
+            try {
+                for (Tuple<E, Long> elementWithBudget : enqueuedByBudget) {
+                    c.add(elementWithBudget.v1());
+                }
             } finally {
                 lock.unlock();
             }

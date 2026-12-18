@@ -898,7 +898,7 @@ public class ThreadPoolMergeExecutorServiceDiskSpaceTests extends ESTestCase {
                 ThreadPoolMergeScheduler.MergeTask mergeTask = mock(ThreadPoolMergeScheduler.MergeTask.class);
                 when(mergeTask.supportsIOThrottling()).thenReturn(randomBoolean());
                 doAnswer(mock -> {
-                    Schedule schedule = randomFrom(Schedule.values());
+                    Schedule schedule = randomFrom(RUN, ABORT, BACKLOG);
                     if (schedule == BACKLOG) {
                         testThreadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
                             // re-enqueue backlogged merge task

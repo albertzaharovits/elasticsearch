@@ -20,6 +20,7 @@ import org.apache.lucene.store.FilterDirectory;
 import org.apache.lucene.store.IOContext;
 import org.apache.lucene.store.IndexOutput;
 import org.apache.lucene.store.RateLimitedIndexOutput;
+import org.elasticsearch.action.ActionListener;
 import org.elasticsearch.common.logging.Loggers;
 import org.elasticsearch.common.settings.Setting;
 import org.elasticsearch.common.unit.ByteSizeValue;
@@ -33,8 +34,10 @@ import org.elasticsearch.index.merge.OnGoingMerge;
 import org.elasticsearch.index.shard.ShardId;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.PriorityQueue;
@@ -327,14 +330,28 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
     // exposed for tests
     // synchronized so that {@code #closed}, {@code #runningMergeTasks} and {@code #backloggedMergeTasks} are modified atomically
     synchronized Schedule schedule(MergeTask mergeTask) {
+        if (mergeTask.abortClaimed) {
+            // The merge task was already aborted out of band (see {@link #claimAbortOfAbortedMergeTask}), there is nothing left to do
+            // for it. But it might be that it was just re-enqueued from the backlog, instead of a task that could have actually run.
+            enqueueBackloggedTasks();
+            return Schedule.SKIP;
+        }
         assert mergeTask.hasStartedRunning() == false;
         if (closed || tragedy != null) {
             // do not run or backlog tasks when closing the merge scheduler, instead abort them
+            mergeTask.abortClaimed = true;
             return Schedule.ABORT;
         } else if (shouldSkipMerge()) {
             if (verbose()) {
                 message(String.format(Locale.ROOT, "skipping merge task %s", mergeTask));
             }
+            mergeTask.abortClaimed = true;
+            return Schedule.ABORT;
+        } else if (mergeTask.onGoingMerge.getMerge().isAborted()) {
+            // The merge has already been flagged as aborted (e.g. by the IndexWriter when it closes), so it can only be finished, which
+            // is quick. Finish it now, even if the limit of concurrently running merges is reached, rather than backlog it, because
+            // whoever flagged it is most likely waiting for it to finish.
+            mergeTask.abortClaimed = true;
             return Schedule.ABORT;
         } else if (runningMergeTasks.size() < getMaxThreadCount()) {
             boolean added = runningMergeTasks.put(mergeTask.onGoingMerge.getMerge(), mergeTask) == null;
@@ -344,6 +361,33 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             backloggedMergeTasks.add(mergeTask);
             return Schedule.BACKLOG;
         }
+    }
+
+    /**
+     * Claims the given merge task, which must be one of this scheduler's, in order to abort it out of band, i.e. without waiting for a
+     * merge thread to get to it. The claim succeeds only if the task's merge is flagged as aborted, and nothing else has started to run or
+     * to abort the task. This guarantees that a merge task is run or aborted exactly once.
+     * The caller MUST abort a task that it successfully claimed. The task is NOT removed from wherever it is waiting (the backlog here, or
+     * the queue of the {@link ThreadPoolMergeExecutorService}), and when a merge thread eventually gets to it {@link #schedule} answers
+     * {@link Schedule#SKIP}.
+     */
+    synchronized boolean claimAbortOfAbortedMergeTask(MergeTask mergeTask) {
+        assert mergeTask.owner == this;
+        if (mergeTask.abortClaimed
+            || mergeTask.hasStartedRunning()
+            || runningMergeTasks.containsKey(mergeTask.onGoingMerge.getMerge())
+            || mergeTask.onGoingMerge.getMerge().isAborted() == false) {
+            return false;
+        }
+        mergeTask.abortClaimed = true;
+        return true;
+    }
+
+    /**
+     * Returns a copy of the merge tasks that are currently backlogged.
+     */
+    synchronized List<MergeTask> getBackloggedMergeTasksSnapshot() {
+        return new ArrayList<>(backloggedMergeTasks);
     }
 
     // exposed for tests
@@ -429,7 +473,10 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
                 // Abort backlogged merges
                 abortBackloggedMergeTasks();
                 // Abort all queued tasks that have been created by this merge scheduler
-                threadPoolMergeExecutorService.abortQueuedMergeTasks(mergeTask -> mergeTask.owner == this);
+                // (the ones that are already claimed to be aborted out of band are left for whoever claimed them)
+                threadPoolMergeExecutorService.abortQueuedMergeTasks(
+                    mergeTask -> mergeTask.owner == this && mergeTask.abortClaimed == false
+                );
             }
         } catch (Exception e) {
             logger.warn("exception when aborting non-running merge tasks", e);
@@ -448,6 +495,10 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
         Exception firstException = null;
         MergeTask backlogged;
         while ((backlogged = backloggedMergeTasks.poll()) != null) {
+            if (backlogged.abortClaimed) {
+                // already aborted out of band, or about to be, by whoever claimed it
+                continue;
+            }
             try {
                 abortMergeTask(backlogged);
                 count += 1;
@@ -554,6 +605,9 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
         private final boolean supportsIOThrottling;
         private final long mergeMemoryEstimateBytes;
         private final Object owner;
+        // Set when something commits to abort this task (which is then done outside the scheduler's monitor), so that nothing else
+        // runs or aborts it too. Guarded by the scheduler's monitor.
+        private boolean abortClaimed;
 
         MergeTask(
             MergeSource mergeSource,
@@ -735,6 +789,32 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
             return onGoingMerge;
         }
 
+        ThreadPoolMergeScheduler getMergeScheduler() {
+            return ThreadPoolMergeScheduler.this;
+        }
+
+        /**
+         * Subscribes the given listener to be notified, once, when the merge of this task is flagged as aborted, whether by this task
+         * (see {@link #abort()}) or by something else, most notably by the {@link org.apache.lucene.index.IndexWriter} when it closes.
+         * The listener can be invoked while the {@code IndexWriter} lock is held, so it must return promptly, and must not block.
+         */
+        void addMergeAbortedListener(ActionListener<Void> listener) {
+            if (onGoingMerge.getMerge() instanceof SizeTrackingOneMerge sizeTrackingMerge) {
+                sizeTrackingMerge.addAbortListener(listener);
+            } else {
+                assert false
+                    : "merges must be wrapped in a SizeTrackingOneMerge (see InternalEngine#wrapMergePolicy) but got "
+                        + onGoingMerge.getMerge().getClass();
+            }
+        }
+
+        /**
+         * See {@link ThreadPoolMergeScheduler#claimAbortOfAbortedMergeTask}.
+         */
+        boolean claimAbortIfMergeAborted() {
+            return ThreadPoolMergeScheduler.this.claimAbortOfAbortedMergeTask(this);
+        }
+
         private static long getNewSegmentSize(MergePolicy.OneMerge currentMerge) {
             // The merged segment's size is captured by SizeTrackingOneMerge when the merge commits, while the IndexWriter lock is held.
             // It must not be read here: by now the segment is visible to the IndexWriter, which may be updating it concurrently, and (for
@@ -830,6 +910,8 @@ public class ThreadPoolMergeScheduler extends MergeScheduler implements Elastics
     enum Schedule {
         ABORT,
         RUN,
-        BACKLOG
+        BACKLOG,
+        // the merge task was already aborted out of band, so there is nothing to do for it
+        SKIP
     }
 }

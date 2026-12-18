@@ -284,7 +284,7 @@ public class ThreadPoolMergeExecutorServiceTests extends ESTestCase {
                     boolean supportsIOThrottling = randomBoolean();
                     when(mergeTask.supportsIOThrottling()).thenReturn(supportsIOThrottling);
                     doAnswer(mock -> {
-                        Schedule schedule = randomFrom(Schedule.values());
+                        Schedule schedule = randomFrom(RUN, ABORT, BACKLOG);
                         if (schedule == BACKLOG) {
                             testThreadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
                                 // reenqueue backlogged merge task
@@ -376,7 +376,7 @@ public class ThreadPoolMergeExecutorServiceTests extends ESTestCase {
                     // all tasks support IO throttling in this test case
                     when(mergeTask.supportsIOThrottling()).thenReturn(true);
                     doAnswer(mock -> {
-                        Schedule schedule = randomFrom(Schedule.values());
+                        Schedule schedule = randomFrom(RUN, ABORT, BACKLOG);
                         if (schedule == BACKLOG) {
                             testThreadPool.executor(ThreadPool.Names.GENERIC).execute(() -> {
                                 // reenqueue backlogged merge task
@@ -780,7 +780,7 @@ public class ThreadPoolMergeExecutorServiceTests extends ESTestCase {
             when(mergeTask.estimatedRemainingMergeSize()).thenReturn(randomLongBetween(0, 10));
             doAnswer(mock -> {
                 // each individual merge task can either "run" or be "backlogged" at any point in time
-                Schedule schedule = randomFrom(Schedule.values());
+                Schedule schedule = randomFrom(RUN, ABORT, BACKLOG);
                 // in either case, the merge task is, at least temporarily, not "available" to run
                 mergeTasksAvailableToRun.remove(mergeTask);
                 // if merge task cannot run, it is backlogged, and should be re enqueued some time in the future
